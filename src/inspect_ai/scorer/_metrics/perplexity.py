@@ -20,7 +20,8 @@ Two aggregation strategies are provided:
 
 Both metrics expect each score's metadata to contain ``"num_tokens"``
 and ``"sum_log_probs"`` (set by the perplexity and target_perplexity
-scorers).
+scorers).  Both take unreduced scores because epoch reducers combine score
+values but keep only the first epoch's metadata.
 
 References:
     - HuggingFace Transformers, "Perplexity of fixed-length models":
@@ -69,7 +70,7 @@ def _exp_or_inf(value: float) -> float:
         return float("inf")
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_token() -> Metric:
     """Corpus-level perplexity weighted by token count.
 
@@ -79,6 +80,9 @@ def perplexity_per_token() -> Metric:
     This is the standard definition of corpus perplexity used in the
     HuggingFace Transformers documentation and the EleutherAI
     lm-evaluation-harness (``weighted_perplexity``).
+
+    When epochs are used, tokens are pooled across all scored epochs and
+    epoch reducers do not apply.
     """
 
     def metric_fn(scores: list[SampleScore]) -> float:
@@ -95,7 +99,7 @@ def perplexity_per_token() -> Metric:
     return metric_fn
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_seq() -> Metric:
     """Corpus-level perplexity with equal weight per sample.
 
@@ -109,6 +113,9 @@ def perplexity_per_seq() -> Metric:
     ``perplexity`` aggregation is a different metric,
     ``exp(-mean(loglikelihood_i))`` over raw per-document
     log-likelihoods with no per-token normalization.
+
+    When epochs are used, each scored epoch counts as one sequence and
+    epoch reducers do not apply.
     """
 
     def metric_fn(scores: list[SampleScore]) -> float:

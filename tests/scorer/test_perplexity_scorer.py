@@ -5,6 +5,8 @@ import math
 import pytest
 from test_helpers.utils import simple_task_state
 
+from inspect_ai import Epochs, Task, eval
+from inspect_ai.dataset import Sample
 from inspect_ai.model._model_output import Logprob, Logprobs
 from inspect_ai.scorer._metric import SampleScore, Score
 from inspect_ai.scorer._metrics.perplexity import (
@@ -12,6 +14,7 @@ from inspect_ai.scorer._metrics.perplexity import (
     perplexity_per_token,
 )
 from inspect_ai.scorer._perplexity import perplexity
+from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
 from inspect_ai.solver._task_state import TaskState
 
@@ -251,3 +254,66 @@ def test_per_seq_overflow_returns_inf() -> None:
     scores = [_make_sample_score(num_tokens=10, sum_log_probs=-10000.0)]
     result = perplexity_per_seq()(scores)  # type: ignore[arg-type]
     assert float(result) == math.inf  # type: ignore[arg-type]
+
+
+# -- Epoch tests --
+
+
+@scorer(metrics=[perplexity_per_token(), perplexity_per_seq()])
+def _epoch_logprobs(epochs: list[tuple[int, float] | None]) -> Scorer:
+    """Score each epoch from its (num_tokens, sum_log_probs), or None for unscored."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        epoch = epochs[state.epoch - 1]
+        if epoch is None:
+            return Score.unscored(reason="scoring_failed")
+        num_tokens, sum_log_probs = epoch
+        return Score(
+            value=-sum_log_probs / num_tokens,
+            metadata={"num_tokens": num_tokens, "sum_log_probs": sum_log_probs},
+        )
+
+    return score
+
+
+def _eval_epochs(
+    epochs: list[tuple[int, float] | None], reducer: str | list[str] | None = None
+) -> dict[str, float]:
+    log = eval(
+        Task(
+            dataset=[Sample(input="x")],
+            solver=[],
+            scorer=_epoch_logprobs(epochs),
+            epochs=Epochs(len(epochs), reducer),
+        ),
+        model="mockllm/model",
+        display="none",
+    )[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    assert len(log.results.scores) == 1
+    return {k: m.value for k, m in log.results.scores[0].metrics.items()}
+
+
+@pytest.mark.parametrize("reducer", [None, "max", ["mean", "max"], []])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_perplexity_uses_every_epoch(
+    reducer: str | list[str] | None, reverse: bool
+) -> None:
+    """Both metrics use all epochs, whatever their order or the reducer."""
+    epochs: list[tuple[int, float] | None] = [(1, -1.0), (3, -9.0)]
+    if reverse:
+        epochs.reverse()
+
+    metrics = _eval_epochs(epochs, reducer)
+
+    assert metrics["perplexity_per_token"] == pytest.approx(math.exp(10 / 4))
+    assert metrics["perplexity_per_seq"] == pytest.approx(math.exp((1 + 3) / 2))
+
+
+def test_perplexity_skips_unscored_epoch() -> None:
+    """An unscored epoch does not hide the scored epochs of the same sample."""
+    metrics = _eval_epochs([None, (2, -4.0)])
+
+    assert metrics["perplexity_per_token"] == pytest.approx(math.exp(2.0))
+    assert metrics["perplexity_per_seq"] == pytest.approx(math.exp(2.0))
